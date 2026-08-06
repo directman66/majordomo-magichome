@@ -185,7 +185,13 @@ $this->set_command($this->id,$command_id, $speed);
 
 
   if ($this->view_mode=='turnon') {
-   $this->turnon($this->id);
+   $linked = SQLSelectOne("SELECT LINKED_OBJECT FROM magichome_commands WHERE DEVICE_ID=".(int)$this->id." AND TITLE='status' AND LINKED_OBJECT!=''");
+   $obj = isset($linked['LINKED_OBJECT']) ? $linked['LINKED_OBJECT'] : '';
+   if ($obj != '') {
+     $this->applyLinkedBrightness($this->id, $obj);
+   } else {
+     $this->turnon($this->id);
+   }
    $this->getinfo2($this->id);
 
     }
@@ -193,19 +199,16 @@ $this->set_command($this->id,$command_id, $speed);
 
   if ($this->view_mode=='colorpicker') {
  global $colorpicker;
-//sg('test.colorpicker',$colorpicker);
-$colorhex=substr($colorpicker,0,6);
-$cid=substr($colorpicker,7);
-
-
-$cmd_rec = SQLSelect("SELECT * FROM magichome_devices");
-$cid=$cmd_rec[0]['ID'];
-//sg('test.cid', $cid);
-
-$ar =(str_split($colorhex, 2));
-
-   $this->set_colorhex($cid, $ar[0],$ar[1],$ar[2]);
-   $this->getinfo2($cid);
+ $colorhex = strtolower(preg_replace('/[^0-9a-f]/i', '', (string)$colorpicker));
+ $colorhex = str_pad(substr($colorhex, 0, 6), 6, '0');
+ $cid = (int)$this->id;
+ if ($cid <= 0) {
+   // Legacy: value was "RRGGBB" + device id glued on
+   $cid = (int)substr(preg_replace('/[^0-9a-f]/i', '', (string)$colorpicker), 6);
+ }
+ if ($cid > 0 && $colorhex !== '') {
+   $this->applyUiColor($cid, $colorhex);
+ }
     }
 
 
@@ -219,7 +222,7 @@ $ar =(str_split($colorhex, 2));
 $color=substr($this->view_mode,10);
 
 $ar=explode("@",$color);
-   $this->set_color($this->id, $ar[0],$ar[1],$ar[2]);
+   $this->set_colordec($this->id, $ar[0],$ar[1],$ar[2]);
    $this->getinfo2($this->id);
     }
 
@@ -229,28 +232,33 @@ $ar=explode("@",$color);
 //sg('test.ccolor',substr($this->view_mode,0,11));
   if (substr($this->view_mode,0,11)=='setcolorhex') {
 $oldcolor=substr($this->view_mode,12);
-
-$color=$this->rgbbgr_get($oldcolor, $this->id);
-
-
-
-
-//sg('test.customhex',$color);
-
-$ar =(str_split($color, 2));
-
-   $this->set_colorhex($this->id, $ar[0],$ar[1],$ar[2]);
-   $this->getinfo2($this->id);
+$oldcolor = strtolower(preg_replace('/[^0-9a-f]/i', '', (string)$oldcolor));
+$oldcolor = str_pad(substr($oldcolor, 0, 6), 6, '0');
+if ((int)$this->id > 0 && $oldcolor !== '') {
+  $this->applyUiColor((int)$this->id, $oldcolor);
+}
     }
 //////////////////////////
 //////////////////////////
 //sg('test.br', substr($this->view_mode,0,10));
   if (substr($this->view_mode,0,10)=='brightness') {
 
-$brightness=substr($this->view_mode,10);
-//sg('test.br', $brightness);
+$brightness=(int)substr($this->view_mode,10);
+if ($brightness < 0) $brightness = 0;
+if ($brightness > 100) $brightness = 100;
 
-$this->brightness($this->id, $brightness);
+$linked = SQLSelectOne("SELECT LINKED_OBJECT FROM magichome_commands WHERE DEVICE_ID=".(int)$this->id." AND TITLE='status' AND LINKED_OBJECT!=''");
+$obj = isset($linked['LINKED_OBJECT']) ? $linked['LINKED_OBJECT'] : '';
+if ($brightness <= 0) {
+  $this->turnoff($this->id);
+  if ($obj != '') {
+    setGlobal($obj.'.status', 0, array($this->name => '0'));
+    setGlobal($obj.'.brightness', 0, array($this->name => '0'));
+  }
+} else {
+  // RGB brightness: scale colorSaved / white. Old brightness() used WW channel as raw %.
+  $this->applyLinkedBrightness($this->id, $obj, $brightness);
+}
    $this->getinfo2($this->id);
     }
 
@@ -335,12 +343,26 @@ $sql="SELECT * FROM magichome_devices WHERE ID=".(int)$properties[$i]['DEVICE_ID
 
                      if ($command=='status'&& $value=='1') {
                          $magichomeObject->turnon($deviceid);
+                         $magichomeObject->applyLinkedBrightness($deviceid, $properties[$i]['LINKED_OBJECT']);
 			 $magichomeObject->getinfo2($deviceid);
                      }
                      if ($command=='status'&& $value=='0') {
                          $magichomeObject->turnoff($deviceid);
 			 $magichomeObject->getinfo2($deviceid);
                      }
+                       if ($command=='level') {
+                         $bri = (int)$value;
+                         if ($bri <= 0) {
+                           $magichomeObject->turnoff($deviceid);
+                           if ($properties[$i]['LINKED_OBJECT'] != '') {
+                             setGlobal($properties[$i]['LINKED_OBJECT'].'.status', 0, array($this->name => '0'));
+                             setGlobal($properties[$i]['LINKED_OBJECT'].'.brightness', 0, array($this->name => '0'));
+                           }
+                         } else {
+                           $magichomeObject->applyLinkedBrightness($deviceid, $properties[$i]['LINKED_OBJECT'], $bri);
+                         }
+                         $magichomeObject->getinfo2($deviceid);
+                       }
                        if ($command=='color') {
                         $colorhex=str_replace('#','',$value);
 //			$ar =(str_split($colorhex, 2));
@@ -383,11 +405,11 @@ $enable=$cmd_rec['VALUE'];
 
 $enable=1;
 $cmd_rec = SQLSelectOne("SELECT VALUE FROM magichome_config where parametr='EVERY'");
-$every=$cmd_rec['VALUE'];
+$every = isset($cmd_rec['VALUE']) ? (int)$cmd_rec['VALUE'] : 60;
 
 
 $cmd_rec = SQLSelectOne("SELECT VALUE FROM magichome_config where parametr='LASTCYCLE_TS'");
-$latest=$cmd_rec['VALUE'];
+$latest = isset($cmd_rec['VALUE']) ? (int)$cmd_rec['VALUE'] : 0;
 
    $tdev = time()-$latest;
    $has = $tdev>$every*60;
@@ -480,11 +502,18 @@ else
 }
 
 
-  $mhdevices=SQLSelect("SELECT *, substr(CURRENTCOLOR,13,6) CCOLOR, substr(CURRENTCOLOR,10,2) BR, substr(CURRENTCOLOR,5,2) TURN FROM magichome_devices");
+  $mhdevices=SQLSelect("SELECT d.*, d.RGBCURRENT AS CCOLOR,
+    SUBSTR(d.CURRENTCOLOR,5,2) AS TURN,
+    COALESCE((SELECT c.VALUE FROM magichome_commands c WHERE c.DEVICE_ID=d.ID AND c.TITLE='level' LIMIT 1), '') AS BR
+    FROM magichome_devices d ORDER BY d.ID");
      $total = count($mhdevices);
          for ($i = 0; $i < $total; $i++) {
 
   $mhdevices[$i]['COMMANDS']=SQLSelect('select * from magichome_effects');
+  // Show percent; empty/unknown stays blank
+  if ($mhdevices[$i]['BR'] !== '' && $mhdevices[$i]['BR'] !== null) {
+    $mhdevices[$i]['BR'] = (int)$mhdevices[$i]['BR'];
+  }
 }
 
 
@@ -752,128 +781,194 @@ function delete_once($id) {
 
 
 
+function colorChannelMax($hex) {
+  $hex = strtolower(preg_replace('/[^0-9a-f]/', '', (string)$hex));
+  $hex = str_pad(substr($hex, 0, 6), 6, '0');
+  $ar = str_split($hex, 2);
+  return max(hexdec($ar[0]), hexdec($ar[1]), hexdec($ar[2]));
+}
+
+function normalizeColor($hex) {
+  $hex = strtolower(preg_replace('/[^0-9a-f]/', '', (string)$hex));
+  $hex = str_pad(substr($hex, 0, 6), 6, '0');
+  $ar = str_split($hex, 2);
+  $r = hexdec($ar[0]);
+  $g = hexdec($ar[1]);
+  $b = hexdec($ar[2]);
+  $max = max($r, $g, $b);
+  if ($max <= 0) {
+    return 'ffffff';
+  }
+  if ($max >= 255) {
+    return sprintf('%02x%02x%02x', $r, $g, $b);
+  }
+  return sprintf('%02x%02x%02x', (int)round($r * 255 / $max), (int)round($g * 255 / $max), (int)round($b * 255 / $max));
+}
+
+function scaleColor($hex, $brightness) {
+  $brightness = (int)$brightness;
+  if ($brightness <= 0) {
+    return '000000';
+  }
+  if ($brightness > 100) {
+    $brightness = 100;
+  }
+  $hex = $this->normalizeColor($hex);
+  $ar = str_split($hex, 2);
+  $factor = $brightness / 100;
+  return sprintf(
+    '%02x%02x%02x',
+    (int)round(hexdec($ar[0]) * $factor),
+    (int)round(hexdec($ar[1]) * $factor),
+    (int)round(hexdec($ar[2]) * $factor)
+  );
+}
+
+function connectDevice($id, $timeoutSec = 2) {
+  $cmd_rec = SQLSelectOne("SELECT IP, PORT FROM magichome_devices WHERE ID=".(int)$id);
+  if (!$cmd_rec['IP']) {
+    return false;
+  }
+  $host = $cmd_rec['IP'];
+  $port = 5577;
+
+  $sock = @socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+  if ($sock === false) {
+    debmes("connectDevice create fail id:$id", 'magichome');
+    return false;
+  }
+  socket_set_option($sock, SOL_SOCKET, SO_SNDTIMEO, array('sec' => $timeoutSec, 'usec' => 0));
+  socket_set_option($sock, SOL_SOCKET, SO_RCVTIMEO, array('sec' => $timeoutSec, 'usec' => 0));
+
+  // Non-blocking connect with timeout ( Magichome controllers often hang forever on blocking connect )
+  socket_set_nonblock($sock);
+  $deadline = microtime(true) + $timeoutSec;
+  $connected = @socket_connect($sock, $host, $port);
+  if ($connected === false) {
+    $err = socket_last_error($sock);
+    // EINPROGRESS / EALREADY are expected for non-blocking
+    while (microtime(true) < $deadline) {
+      $w = array($sock);
+      $r = $e = array();
+      $n = @socket_select($r, $w, $e, 0, 200000);
+      if ($n && count($w)) {
+        $errno = socket_get_option($sock, SOL_SOCKET, SO_ERROR);
+        if ($errno === 0) {
+          $connected = true;
+          break;
+        }
+        debmes("connectDevice SO_ERROR=$errno id:$id host:$host", 'magichome');
+        socket_close($sock);
+        return false;
+      }
+    }
+  }
+  if ($connected === false) {
+    debmes("connectDevice timeout id:$id host:$host", 'magichome');
+    socket_close($sock);
+    return false;
+  }
+  socket_set_block($sock);
+  return $sock;
+}
+
+/**
+ * Resolve base color + brightness for a linked SRGB object and push it to the controller.
+ * Near-black saved colors are treated as broken state and replaced with full white.
+ */
+function applyLinkedBrightness($id, $object = '', $brightness = null) {
+  $base = '';
+  if ($object != '') {
+    $base = getGlobal($object . '.colorSaved');
+    if ($this->colorChannelMax($base) < 8) {
+      $cur = getGlobal($object . '.color');
+      if ($this->colorChannelMax($cur) >= 8) {
+        $base = $cur;
+      }
+    }
+    if ($brightness === null) {
+      $brightness = (int)getGlobal($object . '.brightness');
+    }
+  }
+
+  if ($this->colorChannelMax($base) < 8) {
+    $base = 'ffffff';
+  } else {
+    $base = $this->normalizeColor($base);
+  }
+
+  $brightness = (int)$brightness;
+  if ($brightness <= 0) {
+    $brightness = 100;
+  } elseif ($brightness > 100) {
+    $brightness = 100;
+  }
+
+  $scaled = $this->scaleColor($base, $brightness);
+  $ok = $this->setPowerAndColor($id, 1, $scaled);
+
+  if ($object != '' && $ok) {
+    // Keep object props in sync without re-entering Magichome propertySetHandle.
+    // SOURCE becomes "magichome", so brightnessUpdated/colorSaved guards can skip.
+    setGlobal($object . '.colorSaved', $base, array($this->name => '0'));
+    setGlobal($object . '.color', $scaled, array($this->name => '0'));
+    setGlobal($object . '.brightness', $brightness, array($this->name => '0'));
+    if ($brightness > 0) {
+      setGlobal($object . '.status', 1, array($this->name => '0'));
+    }
+  }
+
+  debmes("applyLinkedBrightness id:$id obj:$object base:$base bri:$brightness scaled:$scaled ok:".(int)$ok, 'magichome');
+  return $scaled;
+}
+
+/**
+ * One TCP session: power on/off and optional RGB set (avoids Magichome single-connection stalls).
+ */
+function setPowerAndColor($id, $on, $rgbHex = '') {
+  $sock = $this->connectDevice($id);
+  if ($sock === false) {
+    return false;
+  }
+
+  if ($on) {
+    $power = chr(0x71).chr(0x23).chr(0x0f).chr(0xa3);
+  } else {
+    $power = chr(0x71).chr(0x24).chr(0x0f).chr(0xa4);
+  }
+  @socket_write($sock, $power);
+
+  if ($on && $rgbHex !== '') {
+    usleep(40000);
+    $rgb1 = str_replace('#', '', $rgbHex);
+    $rgb2 = $this->rgbbgr_get($rgb1, $id);
+    $ar = str_split($rgb2, 2);
+    $message = '31'.$ar[0].$ar[1].$ar[2].'00f00f';
+    $message .= $this->csum($message);
+    @socket_write($sock, hex2bin($message));
+  }
+
+  socket_close($sock);
+  return true;
+}
+
 function turnon($id) {
-$cmd_rec = SQLSelectOne("SELECT IP, PORT FROM magichome_devices WHERE id=".$id);
-$host=$cmd_rec['IP'];
-
-$port=5577;
-
-
-$debug="";
-
-
-if(!($sock = socket_create(AF_INET, SOCK_STREAM, getprotobyname("tcp"))))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-    die("Couldn't create socket: [$errorcode] $errormsg \n");
+  return $this->setPowerAndColor($id, 1);
 }
-
-//Connect socket to remote server
-if(!socket_connect($sock , $host , $port))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-
-}
-
-
-//71:23:0f:a3
-        $broadcast_string = chr(0x71).chr(0x23).chr(0x0f).chr(0xa3);
-
-        socket_sendto($sock, $broadcast_string, strlen($broadcast_string), 0, $host, $port);
-
-
-
-
- }
 
 
 function turnoff($id) {
-
-$cmd_rec = SQLSelectOne("SELECT IP, PORT FROM magichome_devices WHERE id=".$id);
-$host=$cmd_rec['IP'];
-
-$port=5577;
-
-
-if(!($sock = socket_create(AF_INET, SOCK_STREAM, getprotobyname("tcp"))))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-    die("Couldn't create socket: [$errorcode] $errormsg \n");
-}
-
-//Connect socket to remote server
-if(!socket_connect($sock , $host , $port))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-
-}
-
-//71:24:0f:a4
-
-        $broadcast_string = chr(0x71).chr(0x24).chr(0x0f).chr(0xa4);
-
-        socket_sendto($sock, $broadcast_string, strlen($broadcast_string), 0, $host, $port);
+  return $this->setPowerAndColor($id, 0);
 }
 
 
 function set_colordec($id, $R,$G,$B) {
 //color         1 1 1 	31:01:01:01:00:f0:0f:33
 
-$cmd_rec = SQLSelectOne("SELECT IP, PORT FROM magichome_devices WHERE id=".$id);
-$host=$cmd_rec['IP'];
-
-$port=5577;
-
-
-if(!($sock = socket_create(AF_INET, SOCK_STREAM, getprotobyname("tcp"))))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-    die("Couldn't create socket: [$errorcode] $errormsg \n");
-}
-
-//Connect socket to remote server
-if(!socket_connect($sock , $host , $port))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-
-}
-
-//71:24:0f:a4
-
-//        $broadcast_string = chr(0x71).chr(0x24).chr(0x0f).chr(0xa4);
-
-//color         1 1 1 	31:01:01:01:00:f0:0f:33
-//str_pad (27, 5,"0",STR_PAD_LEFT); 
-$HR=str_pad(dechex($R),2,"0");
-$HG=str_pad(dechex($G),2,"0");
-$HB=str_pad(dechex($B),2,"0");
-
-//$HR=dechex($R);
-//$HG=dechex($G);
-//$HB=dechex($B);
-
-//$message="31:01:01:01:00:f0:0f";
-$message="31:$HR:$HG:$HB:00:f0:0f";
-$message=str_replace(":","",$message);
-$message=$message.$this->csum($message);
-//sg('test.message', $message);
-$hexmessage=hex2bin($message);
-
-        socket_sendto($sock, $hexmessage, strlen($hexmessage), 0, $host, $port);
-        usleep(100);
-socket_close($sock);
+$HR=str_pad(dechex((int)$R),2,"0",STR_PAD_LEFT);
+$HG=str_pad(dechex((int)$G),2,"0",STR_PAD_LEFT);
+$HB=str_pad(dechex((int)$B),2,"0",STR_PAD_LEFT);
+$this->set_colorhex($id, $HR,$HG,$HB);
 }
 
 
@@ -923,56 +1018,46 @@ socket_close($sock);
 }
 
 
+function applyUiColor($id, $colorhex) {
+  $colorhex = strtolower(preg_replace('/[^0-9a-f]/i', '', (string)$colorhex));
+  $colorhex = str_pad(substr($colorhex, 0, 6), 6, '0');
+  if ($this->colorChannelMax($colorhex) < 1) {
+    $this->turnoff($id);
+    $this->getinfo2($id);
+    return false;
+  }
+
+  $linked = SQLSelectOne("SELECT LINKED_OBJECT FROM magichome_commands WHERE DEVICE_ID=".(int)$id." AND TITLE='color' AND LINKED_OBJECT!=''");
+  $obj = isset($linked['LINKED_OBJECT']) ? $linked['LINKED_OBJECT'] : '';
+
+  // Keep full-brightness base in colorSaved; output uses current brightness.
+  $base = $this->normalizeColor($colorhex);
+  $bri = 100;
+  if ($obj != '') {
+    $bri = (int)getGlobal($obj . '.brightness');
+    if ($bri <= 0) {
+      $bri = 100;
+    }
+  }
+  $scaled = $this->scaleColor($base, $bri);
+  $ok = $this->setPowerAndColor($id, 1, $scaled);
+  if ($ok && $obj != '') {
+    setGlobal($obj . '.colorSaved', $base, array($this->name => '0'));
+    setGlobal($obj . '.color', $scaled, array($this->name => '0'));
+    setGlobal($obj . '.brightness', $bri, array($this->name => '0'));
+    setGlobal($obj . '.status', 1, array($this->name => '0'));
+  }
+  usleep(80000);
+  $this->getinfo2($id);
+  debmes("applyUiColor id:$id base:$base bri:$bri scaled:$scaled ok:".(int)$ok, 'magichome');
+  return $ok;
+}
+
 function set_colorhex($id, $HR,$HG,$HB) {
-//color         1 1 1 	31:01:01:01:00:f0:0f:33
-
-$cmd_rec = SQLSelectOne("SELECT IP, PORT FROM magichome_devices WHERE id=".$id);
-$host=$cmd_rec['IP'];
-
-$port=5577;
-
-
-if(!($sock = socket_create(AF_INET, SOCK_STREAM, getprotobyname("tcp"))))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-    die("Couldn't create socket: [$errorcode] $errormsg \n");
-}
-
-//Connect socket to remote server
-if(!socket_connect($sock , $host , $port))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-
-}
-
-//71:24:0f:a4
-
-//        $broadcast_string = chr(0x71).chr(0x24).chr(0x0f).chr(0xa4);
-
-//color         1 1 1 	31:01:01:01:00:f0:0f:33
-//str_pad (27, 5,"0",STR_PAD_LEFT); 
-//$HR=str_pad(dechex($R),2,"0");
-//$HG=str_pad(dechex($G),2,"0");
-//$HB=str_pad(dechex($B),2,"0");
-
-//$HR=dechex($R);
-//$HG=dechex($G);
-//$HB=dechex($B);
-
-//$message="31:01:01:01:00:f0:0f";
-$message="31:$HR:$HG:$HB:00:f0:0f";
-$message=str_replace(":","",$message);
-$message=$message.$this->csum($message);
-//sg('test.message', $message);
-$hexmessage=hex2bin($message);
-
-        socket_sendto($sock, $hexmessage, strlen($hexmessage), 0, $host, $port);
-        usleep(100);
-socket_close($sock);
+  $HR = str_pad(preg_replace('/[^0-9a-f]/i', '', (string)$HR), 2, '0', STR_PAD_LEFT);
+  $HG = str_pad(preg_replace('/[^0-9a-f]/i', '', (string)$HG), 2, '0', STR_PAD_LEFT);
+  $HB = str_pad(preg_replace('/[^0-9a-f]/i', '', (string)$HB), 2, '0', STR_PAD_LEFT);
+  return $this->set_colorrgb($id, $HR.$HG.$HB);
 }
 
 
@@ -987,56 +1072,19 @@ $HR=$ar[0];
 $HG=$ar[1];
 $HB=$ar[2];
 
-
-//color         1 1 1 	31:01:01:01:00:f0:0f:33
-
-$cmd_rec = SQLSelectOne("SELECT IP, PORT FROM magichome_devices WHERE id=".$id);
-$host=$cmd_rec['IP'];
-
-$port=5577;
-
-
-if(!($sock = socket_create(AF_INET, SOCK_STREAM, getprotobyname("tcp"))))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-    die("Couldn't create socket: [$errorcode] $errormsg \n");
+$sock = $this->connectDevice($id);
+if ($sock === false) {
+  return false;
 }
 
-//Connect socket to remote server
-if(!socket_connect($sock , $host , $port))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-
-}
-
-//71:24:0f:a4
-
-//        $broadcast_string = chr(0x71).chr(0x24).chr(0x0f).chr(0xa4);
-
-//color         1 1 1 	31:01:01:01:00:f0:0f:33
-//str_pad (27, 5,"0",STR_PAD_LEFT); 
-//$HR=str_pad(dechex($R),2,"0");
-//$HG=str_pad(dechex($G),2,"0");
-//$HB=str_pad(dechex($B),2,"0");
-
-//$HR=dechex($R);
-//$HG=dechex($G);
-//$HB=dechex($B);
-
-//$message="31:01:01:01:00:f0:0f";
 $message="31:$HR:$HG:$HB:00:f0:0f";
 $message=str_replace(":","",$message);
 $message=$message.$this->csum($message);
-//sg('test.message', $message);
 $hexmessage=hex2bin($message);
-
-        socket_sendto($sock, $hexmessage, strlen($hexmessage), 0, $host, $port);
-        usleep(100);
+@socket_write($sock, $hexmessage);
+usleep(100);
 socket_close($sock);
+return true;
 }
 
 
@@ -1044,54 +1092,25 @@ socket_close($sock);
 function brightness($id, $brightness) {
 //color         1 1 1 	31:01:01:01:00:f0:0f:33
 
-$cmd_rec = SQLSelectOne("SELECT IP, PORT FROM magichome_devices WHERE id=".$id);
-$host=$cmd_rec['IP'];
-
-$port=5577;
-
-
-if(!($sock = socket_create(AF_INET, SOCK_STREAM, getprotobyname("tcp"))))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-    die("Couldn't create socket: [$errorcode] $errormsg \n");
-}
-
-//Connect socket to remote server
-if(!socket_connect($sock , $host , $port))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-
+$sock = $this->connectDevice($id);
+if ($sock === false) {
+  return false;
 }
 
 //31:00:00:00:05:0f:0f:54 //1%
 //31:00:00:00:7f:0f:0f:ce //50%
 //31:00:00:00:ff:0f:0f:4e //100 %
 
+$BR=str_pad(dechex((int)$brightness),2,"0",STR_PAD_LEFT);
 
-//        $broadcast_string = chr(0x71).chr(0x24).chr(0x0f).chr(0xa4);
-
-//color         1 1 1 	31:01:01:01:00:f0:0f:33
-//str_pad (27, 5,"0",STR_PAD_LEFT); 
-$BR=str_pad(dechex($brightness),2,"0");
-
-//$HR=dechex($R);
-//$HG=dechex($G);
-//$HB=dechex($B);
-
-//$message="31:01:01:01:00:f0:0f";
-$message="31:00:00:00:".$BR.":f0:0f";
+$message="31:00:00:00:".$BR.":0f:0f";
 $message=str_replace(":","",$message);
 $message=$message.$this->csum($message);
-//sg('test.message', $message);
 $hexmessage=hex2bin($message);
-
-        socket_sendto($sock, $hexmessage, strlen($hexmessage), 0, $host, $port);
-        usleep(100);
+@socket_write($sock, $hexmessage);
+usleep(100);
 socket_close($sock);
+return true;
 }
 
 
@@ -1106,21 +1125,9 @@ $port=5577;
 
 
 sg('test.sql',$id.';'.$sql);
-if(!($sock = socket_create(AF_INET, SOCK_STREAM, getprotobyname("tcp"))))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-    die("Couldn't create socket: [$errorcode] $errormsg \n");
-}
-
-//Connect socket to remote server
-if(!socket_connect($sock , $host , $port))
-{
-    $errorcode = socket_last_error();
-    $errormsg = socket_strerror($errorcode);
-
-
+$sock = $this->connectDevice($id);
+if ($sock === false) {
+  return false;
 }
 //81:8a:8b:96
 $message="81:8a:8b";
@@ -1129,10 +1136,10 @@ $message=$message.$this->csum($message);
 //sg('test.message', $message);
 $hexmessage=hex2bin($message);
 
-        socket_sendto($sock, $hexmessage, strlen($hexmessage), 0, $host, $port);
+        @socket_write($sock, $hexmessage);
 
             $receiveStr = "";
-            $receiveStr = socket_read($sock, 1024, PHP_BINARY_READ);  // The 2 band data received 
+            $receiveStr = @socket_read($sock, 1024, PHP_BINARY_READ);  // The 2 band data received 
                       $receiveStrHex = bin2hex ($receiveStr);   // the 2 hexadecimal data convert 16 hex
 
 
@@ -1147,6 +1154,10 @@ SQLexec("update magichome_config set value='$receiveStrHex' where parametr='DEBU
 socket_close($sock);
 
 $buf= $receiveStrHex;
+if ($buf === '' || strlen($buf) < 14) {
+  debmes("getinfo2 empty/short reply id:$id buf:$buf", 'magichome');
+  return false;
+}
 
  
 
